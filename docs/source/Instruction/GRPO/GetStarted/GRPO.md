@@ -163,6 +163,16 @@ GRPO 训练框架支持集成高性能推理引擎（如 vLLM）来加速采样�
 --offload_bridge true
 ```
 
+#### Qwen3.8-27B 的 SP16 训练
+
+在 16 个训练 rank 上，使用 `--sequence_parallel_size 16 --attn_impl sdpa --per_device_train_batch_size 1 --padding_free false --packing false`，为 `Qwen/Qwen3.8-27B` 启用纯 Ulysses。本地权重目录可命名为 `Qwen3.8-27B`。模型配置需满足普通注意力 24 个 Q head、4 个 KV head，Gated DeltaNet 16 个 K head、48 个 V head。Swift 会记录 `DP=1`、`Ulysses=16`、`Ring=1` 以及实际调用的线性注意力和卷积函数。推理侧的张量并行仍通过 `--vllm_tensor_parallel_size` 单独配置。
+
+对于接入层提供的预切分轨迹，每个真实片段应只分发给一个物理 rank。Swift 按 rank 顺序收集片段，再由 SP 组协作逐条训练。片段应沿用原始采样上下文，保留轨迹的请求 ID、奖励、生成 token、loss mask 和 rollout logprob。工具输出保留在上下文中，并可通过 loss mask 排除其损失。
+
+执行单次 DAPO 更新时，使用 `--num_iterations 1`，将 `--steps_per_generation` 与 `--gradient_accumulation_steps` 设为相同值。每设备批大小为 1 时，采样器的 `generation_batch_size` 和可容纳的真实训练片段数均为 `16 × steps_per_generation`。实际片段数可以更少。空槽安排在真实微批之前，最后一次反向会同步累积梯度。DAPO 按 loss mask 统计有效 token。
+
+首次测量显存时使用 `--grpo_activation_cpu_offload false --grpo_profile_train true`，并关闭 FSDP 配置中的 `activation_cpu_offload`。`grpo_train_profile.jsonl` 记录每个 rank 的真实微批、输入长度、有效 loss token 数、设备峰值分配和预留字节数、从训练批次准备到优化器更新的耗时、是否跳步及两种激活卸载的状态。对比 SP1 与 SP16 的数值时，使用相同的轨迹 token、mask 和权重，并设置 `--lora_dropout 0`。
+
 ### 2. Async(External) Mode
 
 训练与推理资源分离，启动单独的推理服务器

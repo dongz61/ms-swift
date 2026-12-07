@@ -163,6 +163,16 @@ When running in Colocate mode, out-of-memory (OOM) issues may frequently occur. 
 --offload_bridge true
 ```
 
+#### Qwen3.8-27B training with SP16
+
+On a 16-rank run, `--sequence_parallel_size 16 --attn_impl sdpa --per_device_train_batch_size 1 --padding_free false --packing false` enables pure Ulysses for `Qwen/Qwen3.8-27B`. A local copy can use the `Qwen3.8-27B` directory name. The checkpoint must have 24 query and 4 KV heads in full attention and 16 key and 48 value heads in Gated DeltaNet. Swift logs `DP=1`, `Ulysses=16`, `Ring=1`, and the selected linear attention and convolution functions. The rollout tensor-parallel size is configured separately with `--vllm_tensor_parallel_size`.
+
+For an integration that supplies pre-segmented trajectories, hand Swift each real segment once across the physical ranks. Swift gathers them in rank order, then runs one logical segment at a time on the SP group. Use the original sampled context and preserve each trajectory's request ID, reward, generated token IDs, loss mask, and rollout log probabilities. Tool output belongs in the context and can be excluded from the loss via the loss mask.
+
+For a single DAPO update, set `--num_iterations 1` and match `--steps_per_generation` to `--gradient_accumulation_steps`. With a per-device batch size of one, `generation_batch_size` for the sampler and the capacity for real segments are both `16 × steps_per_generation`. The actual number of real segments can be smaller. Unused slots precede the real micro-batches so the final backward synchronizes the gradients. DAPO counts only tokens selected by the loss mask.
+
+Set `--grpo_activation_cpu_offload false --grpo_profile_train true` and leave `activation_cpu_offload` disabled in the FSDP config for the first memory measurement. `grpo_train_profile.jsonl` records each rank's real micro-batches, input lengths, effective loss tokens, peak allocated and reserved device bytes, time from training batch preparation to the optimizer step, whether the optimizer step was skipped, and both activation offload settings. For SP1/SP16 numerical comparison, use the same trajectory tokens, masks, and weights, with `--lora_dropout 0`.
+
 ### 2. Async(External) Mode
 
 Training and inference resources are separated, with a dedicated inference server deployed.

@@ -130,7 +130,7 @@ class DistributedAttention(torch.nn.Module):
             position_ids = self.sequence_parallel.pad(position_ids, padding_value=-1, position_ids=position_ids)
         else:
             # only ulysses
-            position_ids = kwargs.pop('position_ids')
+            position_ids = kwargs.pop('position_ids', None)
             if position_ids is not None:
                 # Reuse the generic gather path so 2D and 3D position_ids share the same SP behavior.
                 position_ids = self.sequence_parallel.gather(position_ids.contiguous(), dim=-1, position_ids=None)

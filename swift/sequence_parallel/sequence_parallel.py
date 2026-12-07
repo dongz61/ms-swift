@@ -9,9 +9,11 @@ from transformers import PreTrainedTokenizer
 from types import SimpleNamespace
 from typing import Optional
 
-from swift.utils import HfConfigFactory, get_cu_seqlens_from_position_ids, get_device, get_dist_setting
+from swift.utils import HfConfigFactory, get_cu_seqlens_from_position_ids, get_device, get_dist_setting, get_logger
 from .ulysses import DistributedAttention
 from .zigzag_ring_attn import zigzag_ring_flash_attn_varlen_func
+
+logger = get_logger()
 
 
 @lru_cache(maxsize=None)
@@ -74,6 +76,7 @@ class SequenceParallel:
         self.tokenizer = None
         self.device_mesh = None
         self.num_heads = None
+        self.gqa_head_repeats = None
         self.causal_mask_func = None
         self.extra_kwargs = {}
 
@@ -104,6 +107,9 @@ class SequenceParallel:
             def sdpa_mask(*args, **kwargs):
                 if self.world_size == 1:
                     return masking_utils.ALL_MASK_ATTENTION_FUNCTIONS._global_mapping['sdpa_origin'](*args, **kwargs)
+                if self.gqa_head_repeats and kwargs.get('attention_mask') is None:
+                    # A single right-padded sequence uses SDPA's implicit causal mask after all-to-all.
+                    return None
                 if 'cache_position' in kwargs:
                     device = kwargs['cache_position'].device
                 else:
@@ -132,6 +138,8 @@ class SequenceParallel:
                 if self.world_size == 1:
                     return _call_create_causal_mask(masking_utils.origin_create_causal_mask, config, input_embeds,
                                                     attention_mask, cache_position_or_past_key_values, *args, **kwargs)
+                if self.gqa_head_repeats and attention_mask is None:
+                    return None
                 input_embeds = torch.ones(
                     (input_embeds.shape[0], input_embeds.shape[1] * self.sp_world_size, input_embeds.shape[2]),
                     dtype=input_embeds.dtype,
@@ -256,18 +264,33 @@ class SequenceParallel:
                                                               attention_mask, *args, **kwargs)
             if dist_attn.local_attn is None:
 
-                def _attention(query, key, value, *args, **kwargs):
+                def _attention(query, key, value, *args, attention_module, **kwargs):
                     query = query.transpose(1, 2)
                     key = key.transpose(1, 2)
                     value = value.transpose(1, 2)
                     if self.rp_world_size > 1:
                         raise NotImplementedError('SDPA does not support Ring attention.')
-                    return ALL_ATTENTION_FUNCTIONS['sdpa_origin'](module, query, key, value, *args, **kwargs)[0]
+                    if self.gqa_head_repeats:
+                        # SDPA uses the local Q/KV ratio, while Qwen's module stores the global ratio.
+                        attention_module = SimpleNamespace(
+                            num_key_value_groups=query.shape[1] // key.shape[1], is_causal=attention_module.is_causal)
+                    return ALL_ATTENTION_FUNCTIONS['sdpa_origin'](attention_module, query, key, value, *args,
+                                                                  **kwargs)[0]
 
                 dist_attn.local_attn = _attention
-            return dist_attn(
-                query_states.transpose(1, 2), key_states.transpose(1, 2), value_states.transpose(1, 2), attention_mask,
-                *args, **kwargs), None
+            query = query_states.transpose(1, 2)
+            key = key_states.transpose(1, 2)
+            value = value_states.transpose(1, 2)
+            if self.gqa_head_repeats:
+                q_repeat, kv_repeat = self.gqa_head_repeats
+                # RoPE has already run. Keep repeats adjacent so each shard receives the correct KV group.
+                query = query.repeat_interleave(q_repeat, dim=2)
+                key = key.repeat_interleave(kv_repeat, dim=2)
+                value = value.repeat_interleave(kv_repeat, dim=2)
+            output = dist_attn(query, key, value, attention_mask, *args, attention_module=module, **kwargs)
+            if self.gqa_head_repeats:
+                output = output[:, :, ::q_repeat, :].contiguous()
+            return output, None
 
         ALL_ATTENTION_FUNCTIONS['flash_attention_2_origin'] = ALL_ATTENTION_FUNCTIONS['flash_attention_2']
         ALL_ATTENTION_FUNCTIONS['sdpa_origin'] = ALL_ATTENTION_FUNCTIONS['sdpa']
@@ -284,6 +307,18 @@ class SequenceParallel:
             inputs_embeds = kwargs.get('inputs_embeds', None)
             position_ids = kwargs['position_ids']
             attention_mask = kwargs.get('attention_mask', None)
+            if self.gqa_head_repeats:
+                inputs = input_ids if input_ids is not None else inputs_embeds
+                if inputs.shape[0] != 1:
+                    raise ValueError('Qwen3.8-27B SP16 requires one sequence per training micro-batch.')
+                if attention_mask is not None:
+                    if attention_mask.ndim != 2 or not attention_mask.all().item():
+                        raise ValueError('Qwen3.8-27B SP16 requires an unpadded sequence before SP splitting. '
+                                         'Use the loss mask to exclude tool tokens from GRPO.')
+                    # End padding introduced by SP is causally invisible to real tokens.
+                    attention_mask = None
+                if kwargs.get('past_key_values') is not None or kwargs.get('use_cache'):
+                    raise ValueError('Qwen3.8-27B SP16 requires use_cache=False during training.')
             if hasattr(_self, 'language_model'):
                 embed_tokens = getattr(_self.language_model, 'embed_tokens', None)
             else:
@@ -344,8 +379,37 @@ class SequenceParallel:
 
         base_model.register_forward_hook(moe_aux_loss_hook, with_kwargs=True)
 
+    @staticmethod
+    def _get_gqa_head_repeats(sp_size, model, padding_free):
+        model_name = getattr(model.model_info, 'model_name', None) or ''
+        if sp_size != 16 or model_name.lower() != 'qwen3.8-27b':
+            return None
+        config = model.config
+        text_config = getattr(config, 'text_config', config)
+        heads = tuple(
+            getattr(text_config, name, None) for name in ('num_attention_heads', 'num_key_value_heads',
+                                                          'linear_num_key_heads', 'linear_num_value_heads'))
+        if config.model_type != 'qwen3_5' or heads != (24, 4, 16, 48):
+            raise ValueError('Qwen3.8-27B SP16 requires qwen3_5 with 24 Q / 4 KV and 16 linear K / 48 linear V '
+                             f'heads. Found model_type={config.model_type}, heads={heads}.')
+        world_size = dist.get_world_size() if dist.is_initialized() else get_dist_setting()[2]
+        if world_size != sp_size:
+            raise ValueError(f'Qwen3.8-27B SP16 requires a training world size of 16. Found {world_size}.')
+        if (padding_free or getattr(text_config, '_attn_implementation', None) != 'sdpa'
+                or getattr(text_config, 'attention_dropout', None) != 0):
+            raise ValueError('Qwen3.8-27B SP16 requires SDPA, zero attention dropout, and '
+                             'padding_free/packing disabled.')
+        return 2, 4
+
     def prepare(self, sp_size: int, model: torch.nn.Module, tokenizer: PreTrainedTokenizer, padding_free: bool):
         from swift.model import get_llm_model
+        gqa_head_repeats = self._get_gqa_head_repeats(sp_size, model, padding_free)
+        if (SequenceParallel._global_inited and (self.gqa_head_repeats or gqa_head_repeats)
+                and (self.world_size != sp_size or self.gqa_head_repeats != gqa_head_repeats)):
+            raise ValueError('Qwen3.8-27B SP16 requires each sequence-parallel model to use the same layout.')
+        self.gqa_head_repeats = gqa_head_repeats
+        if self.gqa_head_repeats:
+            HfConfigFactory.set_config_attr(model.config, 'use_cache', False)
         self.num_heads = HfConfigFactory.get_config_attr(model.config, 'num_key_value_heads')
         if self.num_heads is None:
             self.num_heads = HfConfigFactory.get_config_attr(model.config, 'num_attention_heads')
@@ -365,6 +429,9 @@ class SequenceParallel:
         if not SequenceParallel._global_inited:
             # these operations are global initializations and patches
             self._init_device_mesh()
+            if self.gqa_head_repeats:
+                logger.info(f'Qwen3.8-27B SP16: DP={self.dp_world_size}, Ulysses={self.sp_world_size}, '
+                            f'Ring={self.rp_world_size}, heads per rank: 3 Q / 1 KV (SDPA), 1 linear K / 3 linear V.')
             self._prepare_flash_attn(llm_model)
             SequenceParallel._global_inited = True
 
@@ -649,13 +716,13 @@ class SequenceParallel:
         """Initialize device mesh for sequence and ring parallel.
 
         The logic is unified:
-        1. Determine the Sequence Parallel (SP) size first based on GCD to satisfy constraints.
+        1. Choose Ulysses size from a validated replicated layout or the GCD of heads and SP size.
         2. Allocate all remaining model parallelism to Ring Parallel (RP).
         """
-        _, _, world_size, _ = get_dist_setting()
+        world_size = dist.get_world_size() if dist.is_initialized() else get_dist_setting()[2]
         self.dp_world_size = world_size // self.world_size
-        # SP size is the GCD of num_heads and world_size, guaranteeing it divides both.
-        self.sp_world_size = math.gcd(self.num_heads, self.world_size)
+        # GQA replication makes all heads divisible by SP16 for the validated Qwen layout.
+        self.sp_world_size = self.world_size if self.gqa_head_repeats else math.gcd(self.num_heads, self.world_size)
         # RP takes the remaining factor so all model-parallel GPUs are used.
         self.rp_world_size = self.world_size // self.sp_world_size
 

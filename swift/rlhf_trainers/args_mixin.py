@@ -247,6 +247,10 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
     """A dataclass for configuring parameters for algorithms like DAPO, Dr.GRPO, GSPO, RLOO, and REINFORCE++.
 
     Args:
+        grpo_activation_cpu_offload (bool): Save tensors for GRPO backward on CPU with PyTorch save_on_cpu.
+            Defaults to False.
+        grpo_profile_train (bool): Record per-rank token counts, training time and peak device memory after rollout.
+            Defaults to False.
         epsilon (float): The clipping coefficient. Defaults to 0.2.
         epsilon_high (Optional[float]): The upper clipping coefficient. If set, it forms a clipping range of
             `[epsilon, epsilon_high]` with epsilon. Defaults to None.
@@ -404,6 +408,9 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
     completion_length_limit_scope: Literal['total', 'per_round'] = 'per_round'
     vllm_server_pass_dataset: bool = False
     use_gym_env: Optional[bool] = None
+
+    grpo_activation_cpu_offload: bool = False
+    grpo_profile_train: bool = False
     gym_env: Optional[str] = None
 
     # DAPO, https://arxiv.org/abs/2503.14476

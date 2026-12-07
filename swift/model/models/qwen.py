@@ -1395,6 +1395,10 @@ def _run_qwen3_5_gated_delta_net_sequence_parallel_forward(
 
     cu_seqlens = _get_qwen3_5_cu_seqlens_q() if sp_enabled else kwargs.get('cu_seq_lens_q')
     causal_conv1d_fn, selected_chunk_gated_delta_rule = _get_linear_attention_kernels(mod, cu_seqlens)
+    if sp_enabled and sequence_parallel.gqa_head_repeats:
+        conv_backend = causal_conv1d_fn.__qualname__ if causal_conv1d_fn is not None else 'torch.conv1d'
+        gdn_backend = selected_chunk_gated_delta_rule.__qualname__
+        logger.info_once(f'Qwen3.8-27B SP16 kernels: GDN={gdn_backend}, causal convolution={conv_backend}.')
 
     if cache_params is not None:
         cache_params.conv_states[mod.layer_idx] = F.pad(

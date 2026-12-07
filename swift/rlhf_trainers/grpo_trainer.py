@@ -20,6 +20,7 @@ except ImportError:
 import concurrent.futures
 import inspect
 import os
+import time
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -29,7 +30,7 @@ from collections import defaultdict, deque
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from packaging import version
-from transformers import PreTrainedModel
+from transformers import PreTrainedModel, TrainerCallback
 from transformers.trainer import Trainer as HfTrainer
 from trl import GRPOTrainer as HFGRPOTrainer
 from trl.models import prepare_deepspeed
@@ -53,6 +54,7 @@ from swift.template import Template, TemplateInputs
 from swift.trainers import SwiftMixin, disable_gradient_checkpointing
 from swift.utils import (JsonlWriter, get_cu_seqlens_from_position_ids, get_logger, is_swanlab_available,
                          is_wandb_available, remove_response, seed_worker, to_device, unwrap_model_for_generation)
+from swift.utils.torch_utils import get_torch_device
 from .arguments import GRPOConfig
 from .rollout_mixin import DataType, RolloutTrainerMixin, SyncRefModelCallback
 from .utils import (_ForwardRedirection, collate_to_grpo_micro_batch, compute_chord_loss, encode_sample,
@@ -78,6 +80,62 @@ if is_swanlab_available():
 # Losses normalized by the completion tokens of the whole gradient-accumulation window instead of the tokens of
 # the current micro-batch. See `GRPOTrainer._undo_gradient_accumulation_scaling`.
 WINDOW_NORMALIZED_LOSS_TYPES = ['cispo', 'dapo', 'fipo']
+
+
+class GRPOTrainProfile(TrainerCallback):
+
+    def __init__(self, args, accelerator):
+        self.device_module = get_torch_device()
+        self.accelerator = accelerator
+        self.writer = JsonlWriter(os.path.join(args.output_dir, 'grpo_train_profile.jsonl'))
+        self.started_at = None
+        self.micro_batches = []
+
+    def start(self):
+        if self.started_at is None:
+            reset_peak = getattr(self.device_module, 'reset_peak_memory_stats', None)
+            if reset_peak is not None:
+                self.device_module.synchronize()
+                reset_peak()
+            self.started_at = time.perf_counter()
+
+    def record(self, inputs):
+        self.start()
+        if inputs.get('_sp_idle'):
+            return
+        model_inputs = inputs['model_inputs']
+        attention_mask = model_inputs.get('attention_mask')
+        batch_size, seq_len = model_inputs['input_ids'].shape
+        seq_lens = attention_mask.sum(-1).tolist() if attention_mask is not None else [seq_len] * batch_size
+        self.micro_batches.append({
+            'sequence_lengths': seq_lens,
+            'loss_tokens': inputs['grpo_batch'].completion_mask.sum(-1).tolist(),
+        })
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if self.started_at is None:
+            return
+        max_allocated = getattr(self.device_module, 'max_memory_allocated', None)
+        max_reserved = getattr(self.device_module, 'max_memory_reserved', None)
+        if max_allocated is not None:
+            self.device_module.synchronize()
+        fsdp_config = args.fsdp_config if isinstance(args.fsdp_config, dict) else {}
+        self.writer.append(
+            {
+                'step': state.global_step,
+                'rank': self.accelerator.process_index,
+                'micro_batch_count': len(self.micro_batches),
+                'micro_batches': self.micro_batches,
+                'peak_allocated_bytes': max_allocated() if max_allocated is not None else None,
+                'peak_reserved_bytes': max_reserved() if max_reserved is not None else None,
+                'train_after_rollout_seconds': time.perf_counter() - self.started_at,
+                'grpo_activation_cpu_offload': args.grpo_activation_cpu_offload,
+                'fsdp_activation_cpu_offload': fsdp_config.get('activation_cpu_offload', False),
+                'optimizer_step_was_skipped': self.accelerator.optimizer_step_was_skipped,
+            },
+            gather_obj=True)
+        self.started_at = None
+        self.micro_batches = []
 
 
 class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
@@ -129,6 +187,10 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
 
         self._prepare_liger_loss()
         self._prepare_metrics()
+        logger.info(f'GRPO save_on_cpu activation offload: {args.grpo_activation_cpu_offload}')
+        self._train_profile = GRPOTrainProfile(args, self.accelerator) if args.grpo_profile_train else None
+        if self._train_profile is not None:
+            self.add_callback(self._train_profile)
 
         # Ensure each process receives a unique seed to prevent duplicate completions when generating with
         # transformers if num_generations exceeds per_device_train_batch_size. We could skip it if we use vLLM, but
@@ -199,8 +261,25 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             generate_every = num_rollout_samples * self.num_iterations
             if self._step % generate_every == 0 or self._buffered_inputs is None:
                 micro_batches = self._generate_and_score_completions(inputs)
+                if self.template.sequence_parallel_size > 1 and sequence_parallel.gqa_head_repeats:
+                    idle_steps = num_rollout_samples - len(micro_batches)
+                    if not 0 <= idle_steps < num_rollout_samples:
+                        raise ValueError(f'Expected 1 to {num_rollout_samples} SP16 micro-batches, '
+                                         f'got {len(micro_batches)}.')
+                    if idle_steps:
+                        current_gas = getattr(self, 'current_gradient_accumulation_steps',
+                                              self.args.gradient_accumulation_steps)
+                        if (current_gas != num_rollout_samples or self.args.gradient_accumulation_steps != current_gas
+                                or self.num_iterations != 1 or self.loss_type not in WINDOW_NORMALIZED_LOSS_TYPES):
+                            raise ValueError('Qwen3.8-27B SP16 with unused slots requires a full accumulation window, '
+                                             'steps_per_generation equal to gradient_accumulation_steps before SP '
+                                             'scaling, num_iterations=1, and a window-normalized loss such as DAPO.')
+                        # Keep a real backward in the final slot where FSDP synchronizes accumulated gradients.
+                        micro_batches = [{'_sp_idle': True}] * idle_steps + micro_batches
                 self._buffered_inputs = micro_batches
             micro_batch = self._buffered_inputs[self._step % num_rollout_samples]
+            if self._train_profile is not None:
+                self._train_profile.record(micro_batch)
         else:
             micro_batch = self._generate_and_score_completions(inputs)
         return micro_batch
@@ -431,7 +510,10 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 kl = (per_token_kl * grpo_batch.completion_mask).sum(-1)
                 kl_list.append(kl)
             kl_values = torch.cat(kl_list, dim=0)
-            kl_values = gather(kl_values)
+            # DP1/SP16 has all logical samples in physical rank order on every rank already.
+            if not (self.model.training and self.template.sequence_parallel_size > 1
+                    and sequence_parallel.gqa_head_repeats):
+                kl_values = gather(kl_values)
 
         # Keep weighted rewards for the request-aware (multi-turn) path below.
         rewards = (rewards_per_func * self.reward_weights.unsqueeze(0)).nansum(dim=1)
@@ -703,6 +785,17 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
 
             return rewards_std
 
+    def split_by_mini_batches(self, samples: List[GRPOSample]) -> List[List[GRPOSample]]:
+        chunks = super().split_by_mini_batches(samples)
+        if not (self.model.training and self.template.sequence_parallel_size > 1
+                and sequence_parallel.gqa_head_repeats):
+            return chunks
+        if not any(chunks) or any(len(batch) > 1 for batch in chunks):
+            segment_count = sum(map(len, chunks))
+            raise ValueError(f'Qwen3.8-27B SP16 needs 1 to {len(chunks)} logical training segments per rollout batch. '
+                             f'Got {segment_count} segments after SP gather.')
+        return [batch for batch in chunks if batch]
+
     @profiling_decorator
     def _prepare_batch_inputs(self, samples: List[GRPOSample]) -> List[Dict[str, Any]]:
         """
@@ -716,6 +809,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             organized as [steps_per_generation][batch_size]
         """
         template = self.template
+        if self.model.training and self._train_profile is not None:
+            self._train_profile.start()
         gas_chunks = self.split_by_mini_batches(samples)
         ga_batch_encoded_inputs: List[Dict[str, Any]] = []
         for batch in gas_chunks:
@@ -782,7 +877,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         local_lengths = [inp['grpo_batch'].completion_mask.sum(1).tolist() for inp in ga_batch_encoded_inputs]
         total_lengths = self._gather_and_flatten(local_lengths, dtype=torch.float32, device=device, flatten_level=1)
 
-        # Store num_items_in_batch for DAPO loss (total completion tokens across all processes)
+        # Count tokens in the loss mask after collation, before sequence padding. Under SP, each logical token
+        # appears on world_size / dp_world_size ranks here. Dividing by the physical process count in the loss
+        # yields tokens per DP replica. GatherLoss scales the gradient of each sequence shard before FSDP reduction.
         num_items_in_batch = total_lengths.sum()
         for batch_encoded in ga_batch_encoded_inputs:
             batch_encoded['grpo_batch'].num_items_in_batch = num_items_in_batch
@@ -834,6 +931,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         if isinstance(inputs, list):
             assert len(inputs) == 1
             inputs = inputs[0]
+        if inputs.get('_sp_idle'):
+            return torch.zeros((), device=self.accelerator.device, requires_grad=True)
         model_inputs = inputs['model_inputs']
         grpo_batch = inputs['grpo_batch']
         origin_data = inputs.get('_origin_data')
@@ -1560,9 +1659,12 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 if compute_entropy:
                     entropies = entropies[:, start_idx:end_idx]
         else:
-            per_token_logps = per_token_logps[:, -logits_to_keep - 1:-1]
+            # SP pads at the end, so align shifted log-probs to the original collated length.
+            end_idx = input_ids.shape[-1] - 1
+            start_idx = end_idx - logits_to_keep
+            per_token_logps = per_token_logps[:, start_idx:end_idx]
             if compute_entropy:
-                entropies = entropies[:, -logits_to_keep - 1:-1]
+                entropies = entropies[:, start_idx:end_idx]
 
         return per_token_logps, entropies
 
@@ -1839,7 +1941,9 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             # Wait for the eval rollout to complete
             self._wait_queue(self.eval_queue)
             self.eval_flag = False
-        return super().training_step(model, inputs, num_items_in_batch)
+        offload = torch.autograd.graph.save_on_cpu() if self.args.grpo_activation_cpu_offload else nullcontext()
+        with offload:
+            return super().training_step(model, inputs, num_items_in_batch)
 
     def old_policy(self):
         if self.template.sequence_parallel_size == 1:
