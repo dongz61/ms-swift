@@ -893,26 +893,24 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         total_trunc_masks = self._gather_and_flatten(
             local_trunc_masks, dtype=torch.bool, device=device, flatten_level=1)
 
-        if not self.dynamic_num_samples:
-            clipped_ratio = total_trunc_masks.sum().item() / total_lengths.shape[0]
-            self._metrics[mode]['completions/clipped_ratio'].append(clipped_ratio)
-
-            if all(s.rollout_infos and 'num_turns' in s.rollout_infos for s in samples):
-                num_turns = torch.tensor(gather_object([s.rollout_infos['num_turns'] for s in samples]), device=device)
-                self._metrics[mode]['num_turns'].append(num_turns.float().mean().item())
-        else:
-            request_ids = gather_object([s.request_id for s in samples])
+        # Every rank participates, including ranks with no local samples or missing turn counts.
+        rollout_metadata = gather_object([(s.request_id, (s.rollout_infos or {}).get('num_turns')) for s in samples])
+        last_indices = None
+        if self.dynamic_num_samples:
+            request_ids = [request_id for request_id, _ in rollout_metadata]
             last_indices = self._get_last_indices(request_ids)
-
             final_trunc_masks = total_trunc_masks[last_indices]
             clipped_ratio = final_trunc_masks.sum().item() / final_trunc_masks.shape[0]
-            self._metrics[mode]['completions/clipped_ratio'].append(clipped_ratio)
+        else:
+            clipped_ratio = total_trunc_masks.sum().item() / total_lengths.shape[0]
+        self._metrics[mode]['completions/clipped_ratio'].append(clipped_ratio)
 
-            if all(s.rollout_infos and 'num_turns' in s.rollout_infos for s in samples):
-                num_turns_all = torch.tensor(
-                    gather_object([s.rollout_infos['num_turns'] for s in samples]), device=device)
-                final_num_turns = num_turns_all[last_indices]
-                self._metrics[mode]['num_turns'].append(final_num_turns.float().mean().item())
+        turn_counts = [turns for _, turns in rollout_metadata]
+        if turn_counts and None not in turn_counts:
+            num_turns = torch.tensor(turn_counts, dtype=torch.float32, device=device)
+            if last_indices is not None:
+                num_turns = num_turns[last_indices]
+            self._metrics[mode]['num_turns'].append(num_turns.mean().item())
 
         return ga_batch_encoded_inputs
 
