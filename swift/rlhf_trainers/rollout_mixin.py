@@ -406,6 +406,8 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
         if not self.vllm_version_ge_0_10_2 and getattr(self.args, 'rollout_importance_sampling_mode', None) is not None:
             raise ValueError('rollout_importance_sampling_mode is not supported in vLLM version < 0.10.2, '
                              'please update vLLM to 0.10.2 or later.')
+        if not self.vllm_version_ge_0_10_2 and getattr(args, 'old_policy_logps_source', None) == 'rollout':
+            raise ValueError('old_policy_logps_source=rollout requires vLLM >= 0.10.2 for processed logprobs.')
 
         explicit_use_gym_env = getattr(args, 'use_gym_env', None)
         if explicit_use_gym_env is not None:
@@ -1403,6 +1405,7 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
         - dynamic_num_samples: a scheduler may split one trajectory into multiple training
           samples, so outputs.id must be looked up against the global samples by request_id.
         """
+        require_matching_rollout_logps = getattr(self.args, 'old_policy_logps_source', None) == 'rollout'
         if not self.dynamic_num_samples:
             if self.async_generate and not outputs:
                 return outputs
@@ -1410,7 +1413,8 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
             results = []
             for sample, output in zip(samples, outputs):
                 sample = deepcopy(sample)
-                sample.apply_rollout_output(rollout_output=output)
+                sample.apply_rollout_output(
+                    rollout_output=output, require_matching_rollout_logps=require_matching_rollout_logps)
                 results.append(sample)
             return results
 
@@ -1424,7 +1428,8 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
             request_id = output.response.id
             assert request_id in id2sample, f'Request ID {request_id} not found in inputs'
             sample = deepcopy(id2sample[request_id])
-            sample.apply_rollout_output(rollout_output=output)
+            sample.apply_rollout_output(
+                rollout_output=output, require_matching_rollout_logps=require_matching_rollout_logps)
             results.append(sample)
         return results
 

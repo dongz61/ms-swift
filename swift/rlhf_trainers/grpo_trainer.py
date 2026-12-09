@@ -164,6 +164,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         reward_templates = kwargs.pop('reward_template', None)
         # Teacher kwargs (same set as GKD; setting one turns GRPO into OPD-RL: teacher KL as advantage).
         self._pop_teacher_kwargs(kwargs)
+        if args.old_policy_logps_source == 'rollout' and self._has_teacher_explicit():
+            raise ValueError('old_policy_logps_source=rollout does not support an OPD-RL teacher.')
         self._prepare_algorithm_params()
         super().__init__(model, ref_model, *_args, **kwargs)
         self._prepare_chord_dataset()
@@ -809,22 +811,36 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             organized as [steps_per_generation][batch_size]
         """
         template = self.template
+        use_rollout_logps = getattr(self.args, 'old_policy_logps_source', 'recompute') == 'rollout'
         if self.model.training and self._train_profile is not None:
             self._train_profile.start()
         gas_chunks = self.split_by_mini_batches(samples)
         ga_batch_encoded_inputs: List[Dict[str, Any]] = []
-        for batch in gas_chunks:
+        rollout_errors = []
+        for batch_idx, batch in enumerate(gas_chunks):
             teacher_model_inputs = teacher_grpo_batch = None
             with self._template_context(template):
-                for s in batch:
-                    encoded_inputs = encode_sample(s, template)
-                    encoded_inputs.pop('_extra_kwargs', None)  # pop add_eos
-                    s.encoded = encoded_inputs
-                model_inputs, grpo_batch = collate_to_grpo_micro_batch(
-                    batch, template, device=self.accelerator.device, use_logits_to_keep=True)
+                try:
+                    for s in batch:
+                        encoded_inputs = encode_sample(s, template)
+                        encoded_inputs.pop('_extra_kwargs', None)  # pop add_eos
+                        s.encoded = encoded_inputs
+                    model_inputs, grpo_batch = collate_to_grpo_micro_batch(
+                        batch,
+                        template,
+                        device=self.accelerator.device,
+                        use_logits_to_keep=True,
+                        require_rollout_logps=use_rollout_logps)
+                    has_opsd_batch = build_opsd_samples(batch)
+                    if use_rollout_logps and has_opsd_batch:
+                        raise ValueError('OPSD teacher data is not supported')
+                except (AssertionError, IndexError, KeyError, TypeError, ValueError) as exc:
+                    if not use_rollout_logps:
+                        raise
+                    rollout_errors.append(f'rank {self.accelerator.process_index}, micro-batch {batch_idx}: {exc}')
+                    break
                 # OPSD: the local teacher forwards its own (teacher_prompt + same response)
                 # encoding, so collate a separate teacher micro-batch (different length).
-                has_opsd_batch = build_opsd_samples(batch)
                 is_opsd = (has_opsd_batch and (self._has_teacher_explicit() or self._is_dynamic_self_distillation))
                 if is_opsd:
                     teacher_model_inputs, teacher_grpo_batch = self._collate_teacher_opsd_batch(batch, template)
@@ -837,25 +853,17 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                 # OPD-RL API teacher: keep the SP-gathered chunk samples so teacher routing/fetch
                 # aligns with each grpo_batch (local `samples` are shorter/reordered under SP>1).
                 batch_encoded_inputs['_chunk_samples'] = batch
-            origin_data = batch if (self.dynamic_num_samples and self.is_multimodal) else None
+            ga_batch_encoded_inputs.append(batch_encoded_inputs)
+            if use_rollout_logps:
+                grpo_batch.old_per_token_logps = grpo_batch.rollout_per_token_logps
+                continue
 
+            origin_data = batch_encoded_inputs.get('_origin_data')
             with torch.no_grad(), disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs):
                 grpo_batch.old_per_token_logps = (
                     self._get_per_token_logps_and_entropies(
                         self.model, model_inputs, grpo_batch, origin_data=origin_data)[0])
-                if self.beta == 0.0:
-                    ref_per_token_logps = None
-                elif self.ref_model is not None:
-                    with disable_gradient_checkpointing(self.ref_model, self.args.gradient_checkpointing_kwargs):
-                        ref_per_token_logps = \
-                            self._get_per_token_logps_and_entropies(
-                                self.ref_model, model_inputs, grpo_batch, origin_data=origin_data)[0]
-                else:
-                    with self.null_ref_context():
-                        ref_per_token_logps = \
-                            self._get_per_token_logps_and_entropies(
-                                self.model, model_inputs, grpo_batch, origin_data=origin_data)[0]
-                grpo_batch.ref_per_token_logps = ref_per_token_logps
+                grpo_batch.ref_per_token_logps = self._compute_ref_logps(model_inputs, grpo_batch, origin_data)
                 # OPD-RL: local teacher logp on the sampled tokens (API path filled later).
                 if should_compute_local_teacher_logps(
                         has_teacher_explicit=self._has_teacher_explicit(),
@@ -869,7 +877,19 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
                         origin_data=origin_data,
                         teacher_model_inputs=teacher_model_inputs,
                         teacher_grpo_batch=teacher_grpo_batch)
-            ga_batch_encoded_inputs.append(batch_encoded_inputs)
+
+        if use_rollout_logps:
+            # Every rank reports validation results before any rank enters a model forward.
+            rollout_errors = gather_object(rollout_errors)
+            if rollout_errors:
+                raise ValueError(f'old_policy_logps_source=rollout: {rollout_errors[0]}')
+            if self.beta != 0.0:
+                with torch.no_grad(), disable_gradient_checkpointing(self.model,
+                                                                     self.args.gradient_checkpointing_kwargs):
+                    for inputs in ga_batch_encoded_inputs:
+                        grpo_batch = inputs['grpo_batch']
+                        grpo_batch.ref_per_token_logps = self._compute_ref_logps(inputs['model_inputs'], grpo_batch,
+                                                                                 inputs.get('_origin_data'))
 
         # --- log completion lengths ---
         mode = 'train' if self.model.training else 'eval'
@@ -881,6 +901,8 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
         # appears on world_size / dp_world_size ranks here. Dividing by the physical process count in the loss
         # yields tokens per DP replica. GatherLoss scales the gradient of each sequence shard before FSDP reduction.
         num_items_in_batch = total_lengths.sum()
+        if use_rollout_logps and num_items_in_batch.item() == 0:
+            raise ValueError('old_policy_logps_source=rollout requires at least one loss token in the rollout batch.')
         for batch_encoded in ga_batch_encoded_inputs:
             batch_encoded['grpo_batch'].num_items_in_batch = num_items_in_batch
 
@@ -913,6 +935,17 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             self._metrics[mode]['num_turns'].append(num_turns.mean().item())
 
         return ga_batch_encoded_inputs
+
+    def _compute_ref_logps(self, model_inputs, grpo_batch, origin_data):
+        if self.beta == 0.0:
+            return None
+        if self.ref_model is not None:
+            with disable_gradient_checkpointing(self.ref_model, self.args.gradient_checkpointing_kwargs):
+                return self._get_per_token_logps_and_entropies(
+                    self.ref_model, model_inputs, grpo_batch, origin_data=origin_data)[0]
+        with self.null_ref_context():
+            return self._get_per_token_logps_and_entropies(
+                self.model, model_inputs, grpo_batch, origin_data=origin_data)[0]
 
     def _apply_chat_template_to_messages_list(self, messages_list: DataType):
         prompts_text = []

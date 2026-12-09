@@ -892,10 +892,9 @@ def replace_assistant_response_with_ids(messages: 'Messages',
             loss_mask[-1] = [0] * n_prefix + list(loss_mask[-1])
 
     if loss_mask:
-        assert (
-            len(completion_ids) == len(loss_mask)
-            and all(len(ids) == len(mask) for ids, mask in zip(completion_ids, loss_mask))
-        ), f'completion_ids and loss_mask must have the same length, but got {len(completion_ids)} and {len(loss_mask)}'
+        assert (len(completion_ids) == len(loss_mask)
+                and all(len(ids) == len(mask) for ids, mask in zip(completion_ids, loss_mask))
+                ), 'response_token_ids and response_loss_mask must have matching turn counts and per-turn token counts'
 
     remaining_completions = len(completion_ids)
     completion_index = 0
@@ -2171,34 +2170,86 @@ def build_rollout_logps(
     rollout_logprobs_list: List[Optional[List[List[float]]]],
     completion_mask: torch.Tensor,
     device: torch.device,
+    *,
+    require_exact_match: bool = False,
 ) -> Optional[torch.Tensor]:
     """Convert per-sample ``rollout_logprobs`` into a [B, T] tensor aligned with completion_mask.
 
     Data-structure agnostic: callers pass a list of per-sample nested logprobs
     (``List[List[float]]`` per sample, or ``None``).
 
-    Returns None if logprobs are missing or counts don't match.
+    Strict callers require one finite score per loss token. Other callers may
+    accept a trailing extra score and receive None for missing or misaligned data.
     """
-    lp_list = list(rollout_logprobs_list)
-    if not all(lp is not None and lp for lp in lp_list):
+    if not require_exact_match and not all(rollout_logprobs_list):
         return None
 
     batch_size, seq_len = completion_mask.shape
     rollout_per_token_logps = torch.zeros(batch_size, seq_len, dtype=torch.float32, device=device)
-    for i, nested_lp in enumerate(lp_list):
-        flat_lps = [lp for turn_lps in nested_lp for lp in turn_lps]
-        if not flat_lps:
+    for i, nested_lp in enumerate(rollout_logprobs_list):
+        flat_lps = [lp for turn_lps in (nested_lp or []) for lp in turn_lps]
+        if not flat_lps and not require_exact_match:
             continue
         if any(lp is None for lp in flat_lps):
+            if require_exact_match:
+                raise ValueError(f'sample {i} has missing rollout logprobs')
             return None
         completion_count = int(completion_mask[i].sum().item())
-        if len(flat_lps) == completion_count + 1:
+        if not require_exact_match and len(flat_lps) == completion_count + 1:
             flat_lps = flat_lps[:completion_count]
         if len(flat_lps) != completion_count:
+            if require_exact_match:
+                raise ValueError(f'sample {i} has {len(flat_lps)} rollout logprobs for {completion_count} loss tokens')
             return None
         completion_indices = completion_mask[i].nonzero(as_tuple=True)[0]
-        rollout_per_token_logps[i, completion_indices] = torch.tensor(flat_lps, dtype=torch.float32, device=device)
+        if require_exact_match:
+            logps = torch.tensor(flat_lps, dtype=torch.float32, device='cpu')
+            if not torch.isfinite(logps).all():
+                raise ValueError(f'sample {i} has non-finite rollout logprobs')
+            logps = logps.to(device)
+        else:
+            logps = torch.tensor(flat_lps, dtype=torch.float32, device=device)
+        rollout_per_token_logps[i, completion_indices] = logps
     return rollout_per_token_logps
+
+
+def _validate_rollout_logps_alignment(samples: List[OnPolicySample], labels: torch.Tensor) -> None:
+    """Match each turn's scores to sampled IDs and verify the loss labels after collation."""
+    sampled_loss_ids = []
+    for i, sample in enumerate(samples):
+        response_ids = sample.response_token_ids
+        if not response_ids:
+            raise ValueError(f'sample {i} is missing sampled response_token_ids')
+        if isinstance(response_ids[0], int):
+            response_ids = [response_ids]
+        loss_masks = sample.response_loss_mask
+        if loss_masks and isinstance(loss_masks[0], int):
+            loss_masks = [loss_masks]
+        if loss_masks and len(loss_masks) != len(response_ids):
+            raise ValueError(f'sample {i} has a response_loss_mask turn count that differs from response_token_ids')
+
+        loss_ids_by_turn = []
+        for turn, ids in enumerate(response_ids):
+            if loss_masks:
+                mask = loss_masks[turn]
+                if len(mask) != len(ids) or any(value not in (0, 1) for value in mask):
+                    raise ValueError(f'sample {i} turn {turn} has an invalid response_loss_mask')
+                ids = [token_id for token_id, keep in zip(ids, mask) if keep]
+            loss_ids_by_turn.append((turn, ids))
+
+        rollout_logprobs = sample.rollout_logprobs or [[] for _ in response_ids]
+        if len(rollout_logprobs) != len(loss_ids_by_turn):
+            # Some schedulers omit logprob lists for turns with no loss tokens.
+            loss_ids_by_turn = [(turn, ids) for turn, ids in loss_ids_by_turn if ids]
+            if len(rollout_logprobs) != len(loss_ids_by_turn):
+                raise ValueError(f'sample {i} needs one rollout logprob list per response turn with loss tokens')
+        for (turn, ids), logps in zip(loss_ids_by_turn, rollout_logprobs):
+            if len(logps) != len(ids):
+                raise ValueError(f'sample {i} turn {turn} has {len(logps)} rollout logprobs for {len(ids)} loss tokens')
+            sampled_loss_ids.extend(ids)
+
+    if labels[labels != -100].tolist() != sampled_loss_ids:
+        raise ValueError('loss labels do not match the sampled response_token_ids selected by response_loss_mask')
 
 
 def _normalize_routed_experts_tensor(value: Any) -> torch.Tensor:
@@ -2286,6 +2337,7 @@ def collate_to_grpo_micro_batch(
     padding_to: Optional[int] = None,
     router_replay_mode: str = 'disabled',
     use_logits_to_keep: bool = False,
+    require_rollout_logps: bool = False,
 ) -> Tuple[Dict[str, Any], GRPOBatch]:
     """Collate ``List[OnPolicySample]`` into ``(model_inputs, grpo_batch)``.
 
@@ -2313,7 +2365,10 @@ def collate_to_grpo_micro_batch(
     # Snapshot encode lengths before ``data_collator``: under Megatron CP it mutates each
     # ``encoded`` in place, rounding ``length`` up to a multiple of ``cp_size * 2``.
     expected_lens = [e.get('length') for e in encoded_list]
-    model_inputs = to_device(template.data_collator(encoded_list, padding_to=padding_to), device)
+    model_inputs = template.data_collator(encoded_list, padding_to=padding_to)
+    if require_rollout_logps:
+        _validate_rollout_logps_alignment(samples, model_inputs['labels'])
+    model_inputs = to_device(model_inputs, device)
 
     labels = model_inputs['labels']
     batch_size = len(samples)
@@ -2329,7 +2384,10 @@ def collate_to_grpo_micro_batch(
         logits_to_keep=logits_to_keep,
     )
     truncated_mask = torch.tensor([bool(s.is_truncated) for s in samples], dtype=torch.bool, device=device)
-    rollout_per_token_logps = build_rollout_logps([s.rollout_logprobs for s in samples], completion_mask, device)
+    rollout_per_token_logps = build_rollout_logps([s.rollout_logprobs for s in samples],
+                                                  completion_mask,
+                                                  device,
+                                                  require_exact_match=require_rollout_logps)
 
     routed_experts = build_routed_experts_batch(
         samples,

@@ -199,7 +199,10 @@ class OnPolicySample:
         d['add_eos'] = self.add_eos
         return d
 
-    def apply_rollout_output(self, *, rollout_output: RolloutOutput) -> None:
+    def apply_rollout_output(self,
+                             *,
+                             rollout_output: RolloutOutput,
+                             require_matching_rollout_logps: bool = False) -> None:
         """Merge one rollout output back onto this sample (used post-rollout).
 
         Single- vs multi-turn is inferred from ``rollout_output`` itself, not
@@ -228,10 +231,15 @@ class OnPolicySample:
             self.response_token_ids = choice.token_ids
 
         # rollout logprobs (for importance sampling); keep nested [turn][token]
+        # A scheduler's last choice may be from a turn that the scheduler masked or discarded.
+        choice_matches_ids = not return_by_scheduler and not rollout_output.response_token_ids
         if rollout_output.rollout_logprobs:
             self.rollout_logprobs = rollout_output.rollout_logprobs
-        elif choice.logprobs is not None and 'content' in choice.logprobs:
+        elif ((not require_matching_rollout_logps or choice_matches_ids) and choice.logprobs is not None
+              and 'content' in choice.logprobs):
             self.rollout_logprobs = [[item['logprob'] for item in choice.logprobs['content']]]
+        elif require_matching_rollout_logps:
+            self.rollout_logprobs = []
 
         self.finish_reason = choice.finish_reason
         self.add_eos = False

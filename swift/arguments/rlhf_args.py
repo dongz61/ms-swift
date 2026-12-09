@@ -271,6 +271,8 @@ class RLHFArguments(TeacherModelArguments, GRPOArguments, PPOArguments, RewardMo
             training_args['world_size'] = self.global_world_size
 
     def __post_init__(self):
+        if self.rlhf_type != 'grpo' and self.old_policy_logps_source != 'recompute':
+            raise ValueError('old_policy_logps_source is only supported by Transformers GRPO.')
         self._process_loss_type()
         self._init_grpo()
         self._init_rm()

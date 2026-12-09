@@ -171,6 +171,14 @@ For an integration that supplies pre-segmented trajectories, hand Swift each rea
 
 For a single DAPO update, set `--num_iterations 1` and match `--steps_per_generation` to `--gradient_accumulation_steps`. With a per-device batch size of one, `generation_batch_size` for the sampler and the capacity for real segments are both `16 × steps_per_generation`. The actual number of real segments can be smaller. Unused slots precede the real micro-batches so the final backward synchronizes the gradients. DAPO counts only tokens selected by the loss mask.
 
+### Using rollout log probabilities for DAPO
+
+Transformers GRPO, including FSDP2 and SP16, accepts `--old_policy_logps_source rollout` with synchronous vLLM colocate (vLLM 0.10.2 or later), `--loss_type dapo`, `--num_iterations 1`, `--advantage_estimator grpo`, and `--importance_sampling_level token`. Use `--temperature 1 --top_p 1 --top_k -1 --min_p 0 --repetition_penalty 1` and leave structured output constraints disabled.
+
+The DAPO ratio is `exp(current_logp - rollout_logp)`. Each response turn must supply its sampled token IDs and one finite log probability for every token selected by its response loss mask. Omit log probabilities for masked tokens. In a multi-turn response, either include an empty list for every fully masked turn or omit the log probability lists for all fully masked turns. Swift also checks the token IDs against the training labels, so an extra trailing log probability or an added training label raises an error across ranks before scoring.
+
+Leave `rollout_importance_sampling_mode`, `log_rollout_offpolicy_metrics`, `off_policy_sequence_mask_delta`, `kl_in_reward`, Liger loss, and teacher distillation (OPD-RL, OPSD, RLSD, or SDAR) disabled. Set `--beta 0` to skip reference scoring. With nonzero `beta`, the configured reference still provides the KL term.
+
 Set `--grpo_activation_cpu_offload false --grpo_profile_train true` and leave `activation_cpu_offload` disabled in the FSDP config for the first memory measurement. `grpo_train_profile.jsonl` records each rank's real micro-batches, input lengths, effective loss tokens, peak allocated and reserved device bytes, time from training batch preparation to the optimizer step, whether the optimizer step was skipped, and both activation offload settings. For SP1/SP16 numerical comparison, use the same trajectory tokens, masks, and weights, with `--lora_dropout 0`.
 
 ### 2. Async(External) Mode

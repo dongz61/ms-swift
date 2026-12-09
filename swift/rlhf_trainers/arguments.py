@@ -101,6 +101,7 @@ class GRPOConfig(GRPOArgumentsMixin, TrainArgumentsMixin, HfGRPOConfig):
     def __post_init__(self):
         require_version('trl>=0.26')
         GRPOArgumentsMixin.__post_init__(self)
+        self._validate_old_policy_logps_source()
         TrainArgumentsMixin.__post_init__(self)
         # Skip trl GRPOConfig.__post_init__ (hard-requires num_generations>=2); keep TrainingArguments init.
         super(HfGRPOConfig, self).__post_init__()
@@ -121,3 +122,34 @@ class GRPOConfig(GRPOArgumentsMixin, TrainArgumentsMixin, HfGRPOConfig):
         self.dataloader_drop_last = True
 
         self._init_generation_batch_params()
+
+    def _validate_old_policy_logps_source(self):
+        if self.old_policy_logps_source == 'recompute':
+            return
+        if self.old_policy_logps_source != 'rollout':
+            raise ValueError('old_policy_logps_source must be "recompute" or "rollout".')
+
+        required = {
+            'loss_type': 'dapo',
+            'num_iterations': 1,
+            'importance_sampling_level': 'token',
+            'advantage_estimator': 'grpo',
+            'use_vllm': True,
+            'vllm_mode': 'colocate',
+            'async_generate': False,
+            'temperature': 1.0,
+            'top_p': 1.0,
+            'top_k': -1,
+            'min_p': 0.0,
+            'repetition_penalty': 1.0,
+        }
+        incompatible = [f'{name}={value!r}' for name, value in required.items() if getattr(self, name) != value]
+        for name in ('rollout_importance_sampling_mode', 'off_policy_sequence_mask_delta', 'advantage_reweight'):
+            if getattr(self, name) is not None:
+                incompatible.append(f'{name}=None')
+        for name in ('log_rollout_offpolicy_metrics', 'kl_in_reward', 'use_liger_kernel', 'sdar_loss_coef',
+                     'structured_outputs_regex'):
+            if getattr(self, name):
+                incompatible.append(f'{name} disabled')
+        if incompatible:
+            raise ValueError(f'old_policy_logps_source=rollout requires {", ".join(incompatible)}.')

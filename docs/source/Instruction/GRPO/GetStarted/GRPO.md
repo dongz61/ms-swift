@@ -171,6 +171,14 @@ GRPO 训练框架支持集成高性能推理引擎（如 vLLM）来加速采样�
 
 执行单次 DAPO 更新时，使用 `--num_iterations 1`，将 `--steps_per_generation` 与 `--gradient_accumulation_steps` 设为相同值。每设备批大小为 1 时，采样器的 `generation_batch_size` 和可容纳的真实训练片段数均为 `16 × steps_per_generation`。实际片段数可以更少。空槽安排在真实微批之前，最后一次反向会同步累积梯度。DAPO 按 loss mask 统计有效 token。
 
+### DAPO 复用采样 logprob
+
+Transformers GRPO（包括 FSDP2 和 SP16）支持 `--old_policy_logps_source rollout`。使用同步 vLLM colocate（vLLM 0.10.2 或更高版本），并设置 `--loss_type dapo`、`--num_iterations 1`、`--advantage_estimator grpo` 和 `--importance_sampling_level token`。采样参数使用 `--temperature 1 --top_p 1 --top_k -1 --min_p 0 --repetition_penalty 1`，关闭结构化输出约束。
+
+DAPO 的概率比为 `exp(current_logp - rollout_logp)`。每轮响应须提供实际采样的 token ID，且 loss mask 选中的每个 token 须对应一个有限的 logprob。被屏蔽的 token 不提供 logprob。多轮响应中，可以为每个整轮被屏蔽的响应提供空列表，也可以统一省略这些轮次的 logprob 列表。Swift 还会核对训练标签与采样 token ID，多出的尾部 logprob 或额外的训练标签会在打分前让各 rank 一致报错。
+
+关闭 `rollout_importance_sampling_mode`、`log_rollout_offpolicy_metrics`、`off_policy_sequence_mask_delta`、`kl_in_reward`、Liger loss 和教师蒸馏（OPD-RL、OPSD、RLSD 或 SDAR）。设置 `--beta 0` 可跳过参考模型打分。`beta` 非零时，仍按现有参考模型配置计算 KL 项。
+
 首次测量显存时使用 `--grpo_activation_cpu_offload false --grpo_profile_train true`，并关闭 FSDP 配置中的 `activation_cpu_offload`。`grpo_train_profile.jsonl` 记录每个 rank 的真实微批、输入长度、有效 loss token 数、设备峰值分配和预留字节数、从训练批次准备到优化器更新的耗时、是否跳步及两种激活卸载的状态。对比 SP1 与 SP16 的数值时，使用相同的轨迹 token、mask 和权重，并设置 `--lora_dropout 0`。
 
 ### 2. Async(External) Mode
