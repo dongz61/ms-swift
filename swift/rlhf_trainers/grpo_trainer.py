@@ -2000,10 +2000,11 @@ class GRPOTrainer(RolloutTrainerMixin, SwiftMixin, HFGRPOTrainer):
             yield
         finally:
             # Only reload models that this context actually moved off the GPU.
-            for model in models_to_reload:
-                self.load_model(model)
-            if getattr(self, 'optimizer', None) and self.args.offload_optimizer:
-                self.load_optimizer()
+            if not getattr(self, '_colocate_engine_unsafe', False):
+                for model in models_to_reload:
+                    self.load_model(model)
+                if getattr(self, 'optimizer', None) and self.args.offload_optimizer:
+                    self.load_optimizer()
 
     def log(self, logs: Dict[str, float], start_time: Optional[float] = None) -> None:
         mode = 'train' if self.model.training else 'eval'

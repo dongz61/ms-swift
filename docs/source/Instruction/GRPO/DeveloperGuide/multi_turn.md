@@ -310,3 +310,40 @@ swift 支持从 vLLM 侧返回 rollout 的 logps 用于纠正训推不一致问�
 如果你完全重写了 `run` 方法，需要手动收集和传递 `rollout_logprobs`
 
 具体的实现请参考[内置实现](https://github.com/modelscope/ms-swift/blob/main/swift/rollout/multi_turn.py)
+## Colocate 同轮连续批处理
+
+使用 Transformers GRPO，设置 `--use_vllm true --vllm_mode colocate --async_generate false --vllm_colocate_continuous_batching true`。实例数由训练进程数除以 `--vllm_tensor_parallel_size` 得出，`--vllm_max_num_seqs` 设置每个实例的容量。例如，16 个 rank 使用 `--vllm_tensor_parallel_size 8 --vllm_max_num_seqs 2` 会组成两个 TP8 实例。沿用同卡训练的 `sleep_level` 和 offload 配置。该接口使用进程内 vLLM V1（≥ 0.10.2）、`external_launcher` 和同步的 vLLM 步进，Swift 会关闭 vLLM 的 `async_scheduling`。
+
+训练集成在 `_infer_single_or_multi_turn` 钩子内让**所有 rank** 一起调用 `self.run_colocate_rollout(caller)`。`caller` 在每个 rank 的生产者线程运行，使用该轮请求句柄，可以自行启动多个 Agent。没有本地任务的 rank 可以让回调直接返回。下面的示例为本 rank 的多个样本分别提交请求并按 ID 取回结果。
+
+```python
+import asyncio
+from dataclasses import replace
+
+
+def _infer_single_or_multi_turn(self, samples, request_config, is_global_inputs=False):
+    requests = self.samples2requests(samples)
+    config = self._get_request_config()
+
+    def caller(rollout):
+        async def generate(index, request):
+            request_id = request.uuid or str(index)
+            seed = (config.seed or 0) + index
+            rollout.submit(request_id, request, replace(config, seed=seed), session_id=request_id, timeout=120)
+            return await rollout.result_async(request_id)
+
+        async def run():
+            outputs = await asyncio.gather(*(generate(i, req) for i, req in enumerate(requests)))
+            rollout.finish()
+            return outputs
+
+        return asyncio.run(run())
+
+    return self._postprocess_rollout_outputs(samples, self.run_colocate_rollout(caller))
+```
+
+每条请求可传入独立的 `RequestConfig`，包括 `seed`、`max_tokens` 和 `stop`。同一会话的下一轮使用新的请求 ID 和相同的 `session_id`。原实例满时可以改用有空位的实例，两者都满时保留在公共队列。`result(id)` 提供同步等候，`result_async(id)` 可在事件循环中独立等候。返回的 `RolloutOutput` 包含 `response.id`、`response_token_ids[0]` 和 `rollout_logprobs[0]`，token 和 logprob 按采样顺序一一对应。使用 `old_policy_logps_source=rollout` 时，各请求继续遵守该模式的采样设置，调用方负责将多轮结果与轨迹的 loss mask 对齐。
+
+`cancel(id)` 在步进边界取消等待中或生成中的请求。`submit(..., timeout=...)` 的超时覆盖排队和生成，取消 `result_async` 的任务也会请求中止。`finish()` 关闭本 rank 的提交，回调返回时也会自动关闭。所有回调结束且引擎已清空后才返回训练。调用方或引擎异常会通知所有 rank 并中止本轮。设备 collective 故障由进程组超时处理。
+
+`trace_schedule=True` 会在每个实例的 TP leader 记录 vLLM 调度器实际选中的请求和已开始解码的请求，日志 ID 为 `<提交 rank>:<请求 ID>`。验证迟到请求时，先等 A 出现在 `decoding`，再提交 B，检查后续一条 `scheduled` 同时包含 A 和 B，并核对 B 的回调先返回。实例之间目前每个步进边界同步一次 CPU 控制消息。

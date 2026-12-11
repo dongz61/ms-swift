@@ -321,3 +321,41 @@ If you modify the response in your `step` method (e.g., truncation, adding conte
 If you completely override the `run` method, you need to manually collect and pass `rollout_logprobs`
 
 For implementation, please refer to [here](https://github.com/modelscope/ms-swift/blob/main/swift/rollout/multi_turn.py)
+
+## Continuous batching within a colocate rollout
+
+For Transformers GRPO, set `--use_vllm true --vllm_mode colocate --async_generate false --vllm_colocate_continuous_batching true`. The number of instances is the training world size divided by `--vllm_tensor_parallel_size`, and `--vllm_max_num_seqs` sets the capacity of each instance. For example, 16 ranks with `--vllm_tensor_parallel_size 8 --vllm_max_num_seqs 2` give two TP8 instances with two slots each. Keep the sleep and offload settings for training on the same devices. This interface uses in-process vLLM V1 (≥ 0.10.2) with `external_launcher` and synchronous engine steps. Swift disables vLLM `async_scheduling` for this mode.
+
+Call `self.run_colocate_rollout(caller)` on every rank from the trainer's `_infer_single_or_multi_turn` hook. Each rank runs its callback on a producer thread. Callbacks may run several agents using the per-round handle, and ranks with no local work can return immediately. This example submits each local sample independently and retrieves its result by ID.
+
+```python
+import asyncio
+from dataclasses import replace
+
+
+def _infer_single_or_multi_turn(self, samples, request_config, is_global_inputs=False):
+    requests = self.samples2requests(samples)
+    config = self._get_request_config()
+
+    def caller(rollout):
+        async def generate(index, request):
+            request_id = request.uuid or str(index)
+            seed = (config.seed or 0) + index
+            rollout.submit(request_id, request, replace(config, seed=seed), session_id=request_id, timeout=120)
+            return await rollout.result_async(request_id)
+
+        async def run():
+            outputs = await asyncio.gather(*(generate(i, req) for i, req in enumerate(requests)))
+            rollout.finish()
+            return outputs
+
+        return asyncio.run(run())
+
+    return self._postprocess_rollout_outputs(samples, self.run_colocate_rollout(caller))
+```
+
+Each request can set its own `RequestConfig`, including `seed`, `max_tokens`, and `stop`. Use a fresh request ID with the same `session_id` for a later turn. A new request may use another instance when its preferred instance is full. When every instance is full, it stays in the shared queue. Use `result(id)` for a blocking call or `result_async(id)` to await requests independently. The returned `RolloutOutput` includes `response.id`, `response_token_ids[0]`, and `rollout_logprobs[0]` in sampled order. When using `old_policy_logps_source=rollout`, preserve that mode's sampling settings and align multi-turn results with the trajectory's loss masks.
+
+`cancel(id)` cancels a queued or active request at a step boundary. The timeout in `submit(..., timeout=...)` spans queueing and generation. Cancelling a task awaiting `result_async` also requests an abort. `finish()` closes submissions on this rank, and returning from the callback closes submissions automatically. Training resumes after all callbacks finish and the engines drain. A caller or engine exception is propagated across ranks and aborts the round. Device collective failures are handled by the process group timeout.
+
+Set `trace_schedule=True` to log the vLLM scheduling decisions on each instance's TP leader. Request IDs appear as `<origin rank>:<request ID>`. To verify a late admission, wait for A in `decoding`, submit B, and look for both IDs in the same `scheduled` record. Check that B's callback returns first. The instances synchronize CPU control messages at each step boundary.

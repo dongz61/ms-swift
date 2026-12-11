@@ -483,6 +483,7 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
     dataset_shuffle: Optional[bool] = True
 
     old_policy_logps_source: Literal['recompute', 'rollout'] = 'recompute'
+    vllm_colocate_continuous_batching: bool = False
 
     # Rollout Importance Sampling Correction (off-policy correction)
     # Set to None to disable, or choose from: 'token_truncate', 'token_mask', 'sequence_truncate', 'sequence_mask'
@@ -498,6 +499,10 @@ class GRPOArgumentsMixin(RolloutTrainerArgumentsMixin):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.vllm_colocate_continuous_batching and (not self.use_vllm or self.vllm_mode != 'colocate'
+                                                       or self.async_generate):
+            raise ValueError('vllm_colocate_continuous_batching requires use_vllm, vllm_mode=colocate and '
+                             'async_generate=False.')
         # gym_env implies use_gym_env unless the user said otherwise; mirrors deploy_args behavior so the
         # default propagates to GRPOConfig too (not just RLHFArguments).
         if self.use_gym_env is None and self.gym_env is not None:

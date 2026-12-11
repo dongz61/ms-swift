@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from math import ceil
 from peft.utils.save_and_load import get_peft_model_state_dict
 from queue import Queue
+from threading import get_ident
 from torch.nn import ModuleList
 from torch.utils.data import DataLoader
 from transformers import PreTrainedModel, TrainerCallback
@@ -40,6 +41,7 @@ from swift.utils import (get_current_device, get_logger, is_deepspeed_enabled, i
                          to_device, unwrap_model_for_generation)
 from .arguments import GKDConfig, GRPOConfig, RolloutTrainerArgumentsMixin
 from .base_rollout_mixin import BaseRolloutTrainerMixin
+from .colocate_rollout import ColocateRolloutCleanupError, ColocateRolloutDriver, ColocateRolloutError
 from .gkd_helpers import TeacherServerConfig, parse_teacher_model_server, resolve_dynamic_opd_self_distillation
 from .rlhf_mixin import RLHFTrainerMixin
 from .utils import (VLLM_LORA_INT_ID, VLLM_LORA_NAME, VLLM_LORA_PATH, FlattenedTensorBucket, TensorLoRARequest,
@@ -443,6 +445,13 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
                     list(range(i * self.vllm_tensor_parallel_size, (i + 1) * self.vllm_tensor_parallel_size))
                     for i in range(self.accelerator.num_processes // self.vllm_tensor_parallel_size)
                 ])
+            if getattr(args, 'vllm_colocate_continuous_batching', False):
+                if not self.vllm_version_ge_0_10_2:
+                    raise ValueError('Continuous colocate rollout requires vLLM V1 >= 0.10.2.')
+                os.environ['VLLM_DISABLE_REQUEST_ID_RANDOMIZATION'] = '1'
+                self._colocate_control_group = None
+                if self.accelerator.num_processes > 1:
+                    self._colocate_control_group = dist.new_group(backend='gloo')
             self.enable_offload = args.offload_model or args.offload_optimizer
             # At init (prepare_rollout, before accelerator.prepare()) an FSDP2
             # model is still full-sized on CPU — sharding hasn't happened yet.
@@ -505,8 +514,14 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
         with Swift.grpo_context(model, self.template.processor):
             set_expandable_segments(False)
             # Use load_format from vllm_engine_kwargs if provided, otherwise default to 'auto'
-            vllm_engine_kwargs = self.args.vllm_engine_kwargs or {}
+            vllm_engine_kwargs = dict(self.args.vllm_engine_kwargs or {})
             load_format = vllm_engine_kwargs.pop('load_format', 'auto')
+            if getattr(args, 'vllm_colocate_continuous_batching', False):
+                from vllm import EngineArgs
+                if vllm_engine_kwargs.get('async_scheduling'):
+                    raise ValueError('Continuous colocate rollout requires vLLM async_scheduling=False.')
+                if 'async_scheduling' in inspect.signature(EngineArgs).parameters:
+                    vllm_engine_kwargs['async_scheduling'] = False
             engine = GRPOVllmEngine(
                 model.model_dir,
                 torch_dtype=model.model_info.torch_dtype,
@@ -1186,6 +1201,8 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
         """Efficient inference with vLLM colocate mode support"""
         args = self.args
         assert isinstance(args, RolloutTrainerArgumentsMixin)
+        if getattr(self, '_colocate_engine_unsafe', False):
+            raise ColocateRolloutCleanupError('The colocate engine did not drain. Restart the training job.')
 
         if args.async_generate:
             # Check every rank before updating weights or starting another rollout.
@@ -1235,16 +1252,71 @@ class RolloutTrainerMixin(BaseRolloutTrainerMixin, RLHFTrainerMixin):
 
                 else:
                     with self.multi_turn_completion_length_context():
-                        outputs = self._infer_single_or_multi_turn(samples, self.request_config)
+                        self._colocate_infer_thread = get_ident()
+                        try:
+                            outputs = self._infer_single_or_multi_turn(samples, self.request_config)
+                        finally:
+                            self._colocate_infer_thread = None
             except BaseException:
                 rollout_failed = True
                 raise
             finally:
                 # vLLM must release its memory before offload_context reloads the trainer model.
                 # Keep this cleanup on the exception path as well to avoid masking rollout failures with an OOM.
-                if self.vllm_mode == 'colocate' and args.sleep_level > 0:
+                if (self.vllm_mode == 'colocate' and args.sleep_level > 0
+                        and not getattr(self, '_colocate_engine_unsafe', False)):
                     sleep_vllm_engine(self.engine.engine, args.sleep_level, suppress_errors=rollout_failed)
         return outputs
+
+    def run_colocate_rollout(self, caller, *, trace_schedule=False):
+        """Run a request-producing callback on each rank during the awake rollout phase.
+
+        Call collectively from the trainer's `_infer_single_or_multi_turn` hook. The callback
+        runs on a producer thread and uses only the supplied ColocateRollout request handle.
+        Its return value is returned locally after all ranks' requests have drained.
+        """
+        if (not getattr(self.args, 'vllm_colocate_continuous_batching', False)
+                or getattr(self, '_colocate_infer_thread', None) != get_ident()):
+            raise RuntimeError('Call run_colocate_rollout from the enabled colocate rollout hook on every rank.')
+
+        from swift.infer_engine.colocate_vllm_stepper import GRPOVllmStepper
+
+        rank = self.accelerator.process_index
+        tp_size = self.vllm_tensor_parallel_size
+
+        def exchange(value):
+            if self._colocate_control_group is None:
+                return [value]
+            results = [None] * self.accelerator.num_processes
+            try:
+                with torch.inference_mode(False):
+                    dist.all_gather_object(results, value, group=self._colocate_control_group)
+            except Exception as error:
+                self._colocate_engine_unsafe = True
+                raise ColocateRolloutCleanupError('The colocate control group failed to synchronize.') from error
+            return results
+
+        with self._disable_sp_context(), profiling_context(self, 'generate'):
+            stepper, setup_error = None, None
+            try:
+                stepper = GRPOVllmStepper(
+                    self.engine,
+                    rank,
+                    tp_size,
+                    trace_schedule=trace_schedule,
+                    use_rollout_logps=self.args.old_policy_logps_source == 'rollout')
+            except Exception as error:
+                setup_error = repr(error)
+            errors = exchange(setup_error)
+            for failed_rank, error in enumerate(errors):
+                if error is not None:
+                    raise ColocateRolloutError(f'Cannot start continuous rollout on rank {failed_rank}: {error}')
+            driver = ColocateRolloutDriver(rank, tp_size, exchange, stepper, self._get_request_config())
+            try:
+                return driver.run(caller)
+            except ColocateRolloutCleanupError:
+                self._colocate_engine_unsafe = True
+                raise
 
     def _preprocess_inputs(self, samples: List[OnPolicySample]) -> List[OnPolicySample]:
         """Preprocess samples before inference"""
