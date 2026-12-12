@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import torch
+from dataclasses import asdict
 
+from swift.template import StdTemplateInputs
 from swift.utils import get_logger
 from .protocol import RolloutOutput
 
@@ -30,6 +32,7 @@ class GRPOVllmStepper:
             raise ValueError('The vLLM TP group does not match the Swift colocate instance.')
         self.scheduler = core.scheduler
         self.capacity = core.vllm_config.scheduler_config.max_num_seqs
+        self.max_model_len = core.vllm_config.model_config.max_model_len
         self.leader = rank % tp_size == 0
         self.trace_schedule = trace_schedule and self.leader
         self.instance = rank // tp_size
@@ -42,13 +45,21 @@ class GRPOVllmStepper:
         return self.engine.get_num_unfinished_requests(), self.scheduler.has_requests()
 
     @torch.inference_mode()
-    def add(self, engine_id, request, config):
+    def add(self, engine_id, request, config, prompt_token_ids=None):
         from vllm.sampling_params import RequestOutputKind
 
         config.logprobs = True
         config.return_details = True
-        inputs = self.swift_engine.template.encode(request, return_template_inputs=True)
-        self.swift_engine.set_default_max_tokens(config, inputs)
+        template = self.swift_engine.template
+        if prompt_token_ids is None:
+            inputs = template.encode(request, return_template_inputs=True)
+            self.swift_engine.set_default_max_tokens(config, inputs)
+        else:
+            template_inputs = StdTemplateInputs.from_dict(asdict(request))
+            if template_inputs.is_multimodal:
+                raise ValueError('prompt_token_ids supports text-only requests.')
+            template._preprocess_tools(template_inputs)
+            inputs = {'input_ids': prompt_token_ids.copy(), 'template_inputs': template_inputs}
         params = self.swift_engine._prepare_generation_config(config)
         self.swift_engine._add_stop_words(params, config)
         params.output_kind = RequestOutputKind.FINAL_ONLY
@@ -58,7 +69,7 @@ class GRPOVllmStepper:
                                        or config.structured_outputs_regex):
             raise ValueError('old_policy_logps_source=rollout requires untransformed per-request sampling.')
         adapter_request = self.swift_engine._get_grpo_lora_request()
-        self.requests[engine_id] = (inputs, config)
+        self.requests[engine_id] = (inputs, config, prompt_token_ids)
         self.swift_engine._add_request(inputs, params, engine_id, adapter_request=adapter_request)
 
     def abort(self, engine_ids):
@@ -99,7 +110,10 @@ class GRPOVllmStepper:
             if not output.finished:
                 continue
             engine_id = output.request_id
-            inputs, config = self.requests[engine_id]
+            inputs, config, prompt_token_ids = self.requests[engine_id]
+            if prompt_token_ids is not None and (output.prompt_token_ids is None
+                                                 or list(output.prompt_token_ids) != prompt_token_ids):
+                raise ValueError(f'vLLM returned different prompt token IDs for {engine_id!r}.')
             result = None
             if self.leader:
                 request_id = engine_id.split(':', 1)[1]

@@ -347,3 +347,25 @@ def _infer_single_or_multi_turn(self, samples, request_config, is_global_inputs=
 `cancel(id)` 在步进边界取消等待中或生成中的请求。`submit(..., timeout=...)` 的超时覆盖排队和生成，取消 `result_async` 的任务也会请求中止。`finish()` 关闭本 rank 的提交，回调返回时也会自动关闭。所有回调结束且引擎已清空后才返回训练。调用方或引擎异常会通知所有 rank 并中止本轮。设备 collective 故障由进程组超时处理。
 
 `trace_schedule=True` 会在每个实例的 TP leader 记录 vLLM 调度器实际选中的请求和已开始解码的请求，日志 ID 为 `<提交 rank>:<请求 ID>`。验证迟到请求时，先等 A 出现在 `decoding`，再提交 B，检查后续一条 `scheduled` 同时包含 A 和 B，并核对 B 的回调先返回。实例之间目前每个步进边界同步一次 CPU 控制消息。
+
+### TITO 文本请求
+
+在同一个 rollout 回调中，首次请求可以照常提交消息。后续请求通过 `submit(..., prompt_token_ids=...)` 传入完整的预分词 prompt。Swift 直接将这组 ID 交给 vLLM，跳过消息渲染、分词和模板截断。`InferRequest` 仍可携带消息、工具定义和 `chat_template_kwargs`，这些字段只用于响应解码和工具调用解析。无需消息元数据时可传 `messages=[]`。该方式只接受文本输入，支持可处理文本的多模态模型。
+
+```python
+from swift.infer_engine import InferRequest
+
+first_id = rollout.submit('agent-1-turn-1', first_request, session_id='agent-1')
+first = await rollout.result_async(first_id)
+
+# Tool execution and suffix encoding take place in the caller.
+next_prompt = first.response.prompt_token_ids + first.response_token_ids[0] + suffix_ids
+metadata = InferRequest(messages=[], tools=tools)
+next_id = rollout.submit(
+    'agent-1-turn-2', metadata, session_id='agent-1', prompt_token_ids=next_prompt)
+second = await rollout.result_async(next_id)
+```
+
+`prompt_token_ids` 须为非空的非负整数列表，包含调用方需要的所有特殊 token。容量按可路由实例中最小的 vLLM `max_model_len` 计算。若完整 prompt 已达到或超过该长度，`submit()` 会在入队前抛出 `ValueError`。当 `max_tokens` 超过剩余空间时，仅缩小生成上限。`max_tokens=None` 使用全部剩余空间。省略 `prompt_token_ids` 时继续使用消息模板路径。
+
+`result.response.prompt_token_ids` 是 vLLM 回报的实际 prompt，Swift 会核对它和提交的 ID 是否一致。`result.response_token_ids[0]` 与 `result.rollout_logprobs[0]` 逐项对应。vLLM 返回的已采样 EOS、停止 token 或触发停止字符串的 token 会保留原样，即使解码文本省略了结尾。达到长度上限时 Swift 也不会补 EOS。接入方应根据返回的 ID 判断已有的边界，只把缺失的边界和新内容编码进 `suffix_ids`。

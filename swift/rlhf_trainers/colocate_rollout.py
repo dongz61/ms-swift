@@ -49,9 +49,10 @@ class _Step:
 class ColocateRollout:
     """Thread-safe request handle for one rollout, local to the calling rank."""
 
-    def __init__(self, rank, default_config):
+    def __init__(self, rank, default_config, max_model_len):
         self._rank = rank
         self._default_config = default_config
+        self._max_model_len = max_model_len
         self._lock = Lock()
         self._closed = False
         self._updates = _Updates()
@@ -65,9 +66,14 @@ class ColocateRollout:
                request: InferRequest,
                request_config: RequestConfig | None = None,
                *,
+               prompt_token_ids: list[int] | None = None,
                session_id: str | None = None,
                timeout: float | None = None) -> str:
-        """Enqueue one completion and return its ID. Timeout includes queue time."""
+        """Enqueue one completion and return its ID. Timeout includes queue time.
+
+        A complete text prompt in `prompt_token_ids` bypasses template encoding.
+        The request supplies metadata for response decoding and tool parsing.
+        """
         if not isinstance(request_id, str) or not request_id:
             raise ValueError('request_id must be a nonempty string.')
         if session_id is not None and not isinstance(session_id, str):
@@ -77,13 +83,25 @@ class ColocateRollout:
         config = self._default_config if request_config is None else request_config
         if config.n != 1 or config.stream or config.num_beams != 1 or config.best_of not in (None, 1):
             raise ValueError('Colocate submission requires one non-streaming completion per request.')
+        if prompt_token_ids is not None:
+            if not isinstance(prompt_token_ids, list) or not prompt_token_ids or any(
+                    type(token_id) is not int or token_id < 0 for token_id in prompt_token_ids):
+                raise ValueError('prompt_token_ids must be a nonempty list of nonnegative integers.')
+            remaining = self._max_model_len - len(prompt_token_ids)
+            if remaining <= 0:
+                raise ValueError(f'Prompt length ({len(prompt_token_ids)}) leaves no room for generation '
+                                 f'with max_model_len ({self._max_model_len}).')
+            max_tokens = config.max_tokens
+            if max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0):
+                raise ValueError('max_tokens must be a positive integer or None.')
+            config = replace(config, max_tokens=remaining if max_tokens is None else min(max_tokens, remaining))
         engine_id = self._engine_id(request_id)
         if request_config is None or config.seed is None:
             # Keep sampling independent of process RNG state left by the training ranks.
             digest = blake2b(f'{self._default_config.seed}:{engine_id}'.encode(), digest_size=8).digest()
             config = replace(config, seed=int.from_bytes(digest, 'big') % (1 << 63))
         # Snapshot inputs on the producer. A serialization failure stays local to submit().
-        payload = pickle.dumps((request, config), protocol=pickle.HIGHEST_PROTOCOL)
+        payload = pickle.dumps((request, config, prompt_token_ids), protocol=pickle.HIGHEST_PROTOCOL)
         with self._lock:
             if self._closed:
                 raise RuntimeError('This colocate rollout is closed to submissions.')
@@ -190,16 +208,18 @@ class ColocateRolloutDriver:
         self.instance = rank // tp_size
         self.exchange = exchange
         self.stepper = stepper
-        self.requests = ColocateRollout(rank, default_config)
+        self.requests = ColocateRollout(rank, default_config, stepper.max_model_len)
 
     def run(self, caller):
         try:
-            capacities = self.exchange(self.stepper.capacity)
+            capacities, context_lengths = zip(*self.exchange((self.stepper.capacity, self.stepper.max_model_len)))
             for start in range(0, len(capacities), self.tp_size):
                 group = capacities[start:start + self.tp_size]
                 if group[0] <= 0 or len(set(group)) != 1:
                     raise ColocateRolloutError(f'Invalid colocate capacity within a TP group: {group}.')
             capacities = capacities[::self.tp_size]
+            # A queued request can be assigned to any instance with a free slot.
+            self.requests._max_model_len = min(context_lengths)
             pending = self._apply_commands([], [], [0] * len(capacities))
             caller_thread = Thread(target=self.requests._run_caller, args=(caller, ), daemon=True)
             caller_thread.start()

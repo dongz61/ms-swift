@@ -30,6 +30,7 @@ class _Stepper:
 
     def __init__(self, capacity=2, tp_group=None, inject_failure=False, fail_cleanup=False):
         self.capacity = capacity
+        self.max_model_len = 512
         self.tp_group = tp_group
         self.inject_failure = inject_failure
         self.fail_cleanup = fail_cleanup
@@ -38,13 +39,15 @@ class _Stepper:
         self.scheduled = []
         self.aborted = []
         self.admitted = {}
+        self.prompts = {}
         self.a_decoding = Event()
         self.queued_admitted = Event()
 
-    def add(self, request_id, request, config):
+    def add(self, request_id, request, config, prompt_token_ids=None):
         assert len(self.requests) < self.capacity
         self.requests[request_id] = (request, config, [])
         self.admitted[request_id] = config
+        self.prompts[request_id] = prompt_token_ids
         if request_id == '0:queued':
             self.queued_admitted.set()
 
@@ -173,7 +176,10 @@ class TestColocateContinuousBatching(unittest.TestCase):
 
                 async def agent_b():
                     assert await asyncio.get_running_loop().run_in_executor(None, stepper.a_decoding.wait, 5)
-                    request_id = session.submit('B', 'second agent', _Config(seed=51, max_tokens=8, stop=(53, )))
+                    prompt = [8, 6, 7]
+                    request_id = session.submit(
+                        'B', 'second agent', _Config(seed=51, max_tokens=8, stop=(53, )), prompt_token_ids=prompt)
+                    prompt.clear()
                     result = await session.result_async(request_id)
                     completion_order.append(request_id)
                     return result
@@ -187,6 +193,7 @@ class TestColocateContinuousBatching(unittest.TestCase):
         a, b = driver.run(caller)
         self.assertIn(('0:A', '0:B'), stepper.scheduled)
         self.assertEqual(stepper.scheduled[:2], [('0:A', ), ('0:A', )])
+        self.assertEqual(stepper.prompts, {'0:A': None, '0:B': [8, 6, 7]})
         self.assertEqual(completion_order, ['B', 'A'])
         self.assertEqual(a, ('first agent', list(range(11, 35)), [-token / 100 for token in range(11, 35)], False))
         self.assertEqual(b, ('second agent', [51, 52, 53], [-0.51, -0.52, -0.53], True))

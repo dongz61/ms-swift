@@ -359,3 +359,25 @@ Each request can set its own `RequestConfig`, including `seed`, `max_tokens`, an
 `cancel(id)` cancels a queued or active request at a step boundary. The timeout in `submit(..., timeout=...)` spans queueing and generation. Cancelling a task awaiting `result_async` also requests an abort. `finish()` closes submissions on this rank, and returning from the callback closes submissions automatically. Training resumes after all callbacks finish and the engines drain. A caller or engine exception is propagated across ranks and aborts the round. Device collective failures are handled by the process group timeout.
 
 Set `trace_schedule=True` to log the vLLM scheduling decisions on each instance's TP leader. Request IDs appear as `<origin rank>:<request ID>`. To verify a late admission, wait for A in `decoding`, submit B, and look for both IDs in the same `scheduled` record. Check that B's callback returns first. The instances synchronize CPU control messages at each step boundary.
+
+### Pretokenized text prompts for TITO
+
+Inside the same rollout callback, the first request can use messages as usual. For a later turn, pass the complete pretokenized prompt to `submit(..., prompt_token_ids=...)`. Swift sends these IDs to vLLM directly, bypassing message rendering, tokenization, and template truncation. The `InferRequest` can still carry messages, tools, and `chat_template_kwargs` for response decoding and tool parsing. Use `messages=[]` when only other metadata is needed. This path supports text inputs, including text sent to a multimodal model.
+
+```python
+from swift.infer_engine import InferRequest
+
+first_id = rollout.submit('agent-1-turn-1', first_request, session_id='agent-1')
+first = await rollout.result_async(first_id)
+
+# Tool execution and suffix encoding take place in the caller.
+next_prompt = first.response.prompt_token_ids + first.response_token_ids[0] + suffix_ids
+metadata = InferRequest(messages=[], tools=tools)
+next_id = rollout.submit(
+    'agent-1-turn-2', metadata, session_id='agent-1', prompt_token_ids=next_prompt)
+second = await rollout.result_async(next_id)
+```
+
+`prompt_token_ids` must be a nonempty list of nonnegative integers and include any special tokens needed by the caller. The shared context limit is the smallest vLLM `max_model_len` among the instances that can serve the request. If the prompt reaches or exceeds that limit, `submit()` raises `ValueError` before queueing. A `max_tokens` that exceeds the remaining context is capped at the remaining space. `max_tokens=None` uses all remaining space. Omitting `prompt_token_ids` uses the message template path.
+
+`result.response.prompt_token_ids` contains the prompt reported by vLLM, which Swift checks against the submitted IDs. `result.response_token_ids[0]` and `result.rollout_logprobs[0]` align token by token. Any sampled EOS, stop token, or tokens that triggered a stop string are preserved as returned by vLLM, even if the decoded text omits the ending. Swift adds no EOS on length termination. Inspect the returned IDs and encode only missing boundaries and new content into `suffix_ids`.
